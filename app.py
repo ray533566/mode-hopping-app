@@ -3,7 +3,15 @@ app.py  -  Mode Hopping Analysis Web App (Streamlit)
 =====================================================
 Supports two data formats:
   1. PC Raw Data  : paired {SN}_Operational Current_*.csv + {SN}_Maximum Current_*.csv
-  2. WRP Raw Data : single CSV per SN (e.g. P172254XXXXXX.csv), columns without brackets
+  2. WRP Raw Data : single file per SN (CSV / XLS / XLSX), columns without brackets
+
+Key behaviours (WRP format):
+  - Reads CSV, XLS (binary or SpreadsheetML XML), and XLSX automatically.
+  - When a folder contains both CSV and XLS for the same SN, CSV is preferred
+    (CSV is always the most up-to-date copy; XLS is treated as a partial backup).
+  - ALL TESTNUMBER sessions in a file are analysed independently – one 4-CH
+    block is written per (SN, Equipment) test session, so multi-retest SNs are
+    fully captured instead of only the last test being kept.
 
 Deploy on Streamlit Cloud:
   1. Push this folder to a public GitHub repo
@@ -114,7 +122,7 @@ st.markdown("""
 st.markdown('<p class="main-title">MODE HOPPING ANALYSIS</p>', unsafe_allow_html=True)
 st.markdown('<p class="sub-title">Optical Transceiver  |  WRP / PC Raw Data  ->  Filled Excel Report</p>',
             unsafe_allow_html=True)
-st.divider()
+st.markdown("---")
 
 # ── shared constants ──────────────────────────────────────────────────────────
 CH_RANGE = {1:(1265,1275), 2:(1285,1295), 3:(1305,1315), 4:(1325,1335)}
@@ -154,8 +162,49 @@ def strip_brackets(df):
     df.columns = [c.strip("[]") for c in df.columns]
     return df
 
+def _read_spreadsheetml(path):
+    """Parse Office 2003 SpreadsheetML XML (.xls saved as XML) into a DataFrame."""
+    import xml.etree.ElementTree as ET, re as _re
+    NS = {'ss': 'urn:schemas-microsoft-com:office:spreadsheet'}
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        content = _re.sub(r' +\n', '\n', f.read())
+    root = ET.fromstring(content)
+    ws    = root.find('.//ss:Worksheet', NS)
+    table = ws.find('ss:Table', NS)
+    rows_data = []
+    for row in table.findall('ss:Row', NS):
+        cells = []
+        for cell in row.findall('ss:Cell', NS):
+            data = cell.find('ss:Data', NS)
+            cells.append(data.text if data is not None else None)
+        rows_data.append(cells)
+    if not rows_data:
+        return pd.DataFrame()
+    headers = [str(h) if h is not None else '' for h in rows_data[0]]
+    return pd.DataFrame(rows_data[1:], columns=headers)
+
+def read_data_file(path):
+    """Read CSV, XLS (binary or SpreadsheetML XML), or XLSX into a DataFrame."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".csv":
+        return pd.read_csv(path)
+    elif ext == ".xlsx":
+        return pd.read_excel(path, engine="openpyxl")
+    elif ext == ".xls":
+        # Detect SpreadsheetML XML vs legacy binary XLS
+        with open(path, 'rb') as f:
+            header = f.read(6)
+        if header.startswith(b'<?xml') or header.startswith(b'\xef\xbb\xbf<?'):
+            return _read_spreadsheetml(path)
+        else:
+            return pd.read_excel(path, engine="xlrd")
+    else:
+        raise ValueError("Unsupported file type: {}".format(ext))
+
 def failures(df):
-    return df[df["FailureCodeID"].astype(str) != "0"]
+    # Exclude both "0" (pass) and NaN/None (empty cell in XLS).
+    fid = df["FailureCodeID"].astype(str).str.strip()
+    return df[~fid.isin(["0", "0.0", "nan", "None", ""])]
 
 def up_row(ch_df, fail_idx):
     pos = ch_df.index.get_loc(fail_idx)
@@ -245,12 +294,12 @@ def detect_issue_pc(df_ope, df_max):
     for _, f in failures(df_ope).iterrows():
         if "_" not in str(f["CHNumber"]): continue
         dw = dw_value(f["FailureCodeID"])
-        types.add("TxP Less" if dw > 1 else ("SMSR" if is_smsr_txp(f["TXP"]) else "Mode Hopping"))
+        types.add("TxP Less" if dw > 1 else ("SMSR" if (not pd.isna(f["TXP"]) and float(f["TXP"]) < -10) else "Mode Hopping"))
 
     for _, f in failures(df_max).iterrows():
         if "_" not in str(f["CHNumber"]): continue
         dw = dw_value(f["FailureCodeID"])
-        types.add("Multimode_candidate" if dw > 1 else ("SMSR" if is_smsr_txp(f["TXP"]) else "Mode Hopping"))
+        types.add("Multimode_candidate" if dw > 1 else ("SMSR" if (not pd.isna(f["TXP"]) and float(f["TXP"]) < -10) else "Mode Hopping"))
 
     if "Multimode_candidate" in types:
         if find_multimode_event(df_max)[0] is not None:
@@ -294,15 +343,28 @@ def analyse_pc_sn(sn, df_ope, df_max):
         if anchor_ch is not None:
             fill_max(block, anchor_ch, event_temp, anchor_wl, "Multimode")
     else:
+        ch_max_types = {}
+        ch_max_first = {}
         for _, f in failures(df_max).iterrows():
             ch_raw = str(f["CHNumber"])
             if "_" not in ch_raw: continue
             ch_num = int(ch_raw.split("_")[0])
             dw = dw_value(f["FailureCodeID"])
             if dw > 1 and not is_smsr_txp(f["TXP"]): continue
-            status = smsr_label(f["TXP"]) if is_smsr_txp(f["TXP"]) else "Mode Hopping"
-            if block["CH{}".format(ch_num)]["Max_Cur"] == 0:
-                fill_max(block, ch_num, f["Case_Temp"], f["Wavelength"], status)
+            t = "SMSR" if is_smsr_txp(f["TXP"]) else "Mode Hopping"
+            if ch_num not in ch_max_types:
+                ch_max_types[ch_num] = set()
+                ch_max_first[ch_num] = f
+            ch_max_types[ch_num].add(t)
+        for ch_num, types in ch_max_types.items():
+            row = ch_max_first[ch_num]
+            if "Mode Hopping" in types and "SMSR" in types:
+                combined = "Mode Hopping + SMSR"
+            elif "SMSR" in types:
+                combined = smsr_label(row["TXP"])
+            else:
+                combined = "Mode Hopping"
+            fill_max(block, ch_num, row["Case_Temp"], row["Wavelength"], combined)
     return block
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -310,22 +372,28 @@ def analyse_pc_sn(sn, df_ope, df_max):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def last_test(df):
-    return df[df["TESTNUMBER"] == df["TESTNUMBER"].unique()[-1]].copy()
+    valid_tn = df["TESTNUMBER"].dropna().unique()
+    return df[df["TESTNUMBER"] == valid_tn[-1]].copy()
 
 def detect_issue_wrp(lt):
     fail_rows = failures(lt)
     if len(fail_rows) == 0: return "PASS"
-    types = set()
+    types     = set()
+    ope_types = set()   # types from Operational-current failures only
     for _, f in fail_rows.iterrows():
         ch_raw = str(f["CHNumber"])
         if "_" not in ch_raw: continue
         ch_num = int(ch_raw.split("_")[0])
+        cur    = ch_raw.split("_")[1]
         txp = f["TXP"]; wl = f["Wavelength"]; dw = dw_value(f["FailureCodeID"])
         if dw > 5:
             lo, hi = CH_RANGE.get(ch_num, (0,9999))
-            types.add("TxP Less")
+            t = "TxP Less"
         else:
-            types.add("SMSR" if is_smsr_txp(txp) else "Mode Hopping")
+            t = "SMSR" if is_smsr_txp(txp) else "Mode Hopping"
+        types.add(t)
+        if cur == "Operational":
+            ope_types.add(t)
 
     max_df = lt[lt["CHNumber"].str.endswith("_Maximum").fillna(False)].copy()
     if len(max_df):
@@ -335,8 +403,11 @@ def detect_issue_wrp(lt):
         for _, grp in max_df.groupby("Case_Temp"):
             wl_map = dict(zip(grp["ch_n"], grp["Wavelength"]))
             for anchor_ch, (lo, hi) in CH_RANGE.items():
-                if len([c for c, w in wl_map.items() if lo <= w <= hi]) >= 3:
-                    types.add("Multimode")
+                try:
+                    if len([c for c, w in wl_map.items() if lo <= float(w) <= hi]) >= 3:
+                        types.add("Multimode")
+                except (TypeError, ValueError):
+                    pass
 
     if not types:                                            return "PASS"
     if types == {"Mode Hopping"}:                           return "Mode Hopping"
@@ -345,32 +416,52 @@ def detect_issue_wrp(lt):
     if types == {"Multimode"}:                              return "Multimode"
     if "Multimode" in types:                                return "Multimode"
     if "Mode Hopping" in types and "SMSR" in types:        return "Mode Hopping + SMSR"
+    if "SMSR" in types and "TxP Less" in types:
+        # SMSR from Operational failures → TxP Less is secondary → "SMSR"
+        # SMSR only from Maximum failures → instability at Ope + mode-hop at Max → "Mode Hopping + SMSR"
+        return "SMSR" if "SMSR" in ope_types else "Mode Hopping + SMSR"
     if "Mode Hopping" in types and "TxP Less" in types:    return "Mode Hopping"
     return " + ".join(sorted(types))
 
 def analyse_wrp_sn(df):
-    lt = last_test(df)
-    sn = lt["TESTSN"].iloc[0]; wo = lt["WO"].iloc[0]; eq = lt["EQUPMENT"].iloc[0]
-    issue = detect_issue_wrp(lt)
-    block = make_block(sn, wo, issue, eq)
-    if issue == "PASS": return block
+    """Analyse ALL test sessions in the DataFrame (one block per TESTNUMBER)."""
+    # Ensure numeric types for key columns.
+    # NOTE: FailureCodeID must NOT be converted – it uses "dW/dT:X" string
+    # format; converting it turns "0" → 0.0 whose str() becomes "0.0" ≠ "0",
+    # wrongly treating every PASS row as a failure.
+    # Use is_numeric_dtype() instead of dtype==object so pandas StringDtype
+    # (returned by SpreadsheetML readers) is also handled correctly.
+    for col in ["TXP", "Wavelength", "Case_Temp"]:
+        if col in df.columns and not pd.api.types.is_numeric_dtype(df[col]):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    for _, f in failures(lt).iterrows():
-        ch_raw = str(f["CHNumber"])
-        if "_" not in ch_raw: continue
-        ch_num = int(ch_raw.split("_")[0]); cur = ch_raw.split("_")[1]
-        txp = f["TXP"]; wl = f["Wavelength"]; dw = dw_value(f["FailureCodeID"])
-        status = ("TxP Less" if dw > 5 else (smsr_label(txp) if is_smsr_txp(txp) else "Mode Hopping"))
-        if cur == "Maximum":
-            if block["CH{}".format(ch_num)]["Max_Cur"] == 0:
-                fill_max(block, ch_num, f["Case_Temp"], wl, status)
-        else:
-            if block["CH{}".format(ch_num)]["Ope_Cur"] == 0:
-                ch_df = lt[lt["CHNumber"] == ch_raw]
-                prev  = up_row(ch_df, f.name)
-                wl2   = prev["Wavelength"] if not pd.isna(prev["Wavelength"]) and prev["Wavelength"] != 0 else ""
-                fill_ope(block, ch_num, prev["Case_Temp"], wl2, status)
-    return block
+    valid_tns = df["TESTNUMBER"].dropna().unique()
+    blocks = []
+    for tn in valid_tns:
+        lt  = df[df["TESTNUMBER"] == tn].copy()
+        sn  = lt["TESTSN"].iloc[0]
+        wo  = lt["WO"].iloc[0]
+        eq  = lt["EQUPMENT"].iloc[0]
+        issue = detect_issue_wrp(lt)
+        block = make_block(sn, wo, issue, eq)
+        if issue != "PASS":
+            for _, f in failures(lt).iterrows():
+                ch_raw = str(f["CHNumber"])
+                if "_" not in ch_raw: continue
+                ch_num = int(ch_raw.split("_")[0]); cur = ch_raw.split("_")[1]
+                txp = f["TXP"]; wl = f["Wavelength"]; dw = dw_value(f["FailureCodeID"])
+                status = ("TxP Less" if dw > 5 else (smsr_label(txp) if is_smsr_txp(txp) else "Mode Hopping"))
+                if cur == "Maximum":
+                    if block["CH{}".format(ch_num)]["Max_Cur"] == 0:
+                        fill_max(block, ch_num, f["Case_Temp"], wl, status)
+                else:
+                    if block["CH{}".format(ch_num)]["Ope_Cur"] == 0:
+                        ch_df = lt[lt["CHNumber"] == ch_raw]
+                        prev  = up_row(ch_df, f.name)
+                        wl2   = prev["Wavelength"] if not pd.isna(prev["Wavelength"]) and prev["Wavelength"] != 0 else ""
+                        fill_ope(block, ch_num, prev["Case_Temp"], wl2, status)
+        blocks.append(block)
+    return blocks
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  XLSX WRITER
@@ -448,33 +539,31 @@ def build_xlsx(all_blocks):
 #  STREAMLIT UI
 # ══════════════════════════════════════════════════════════════════════════════
 
-col_left, col_right = st.columns([1, 1], gap="large")
+col_left, col_right = st.columns([1, 1])
 
 # ── LEFT: upload & settings ───────────────────────────────────────────────────
 with col_left:
     st.markdown("### <span class='step-num'>1</span> Upload ZIP File", unsafe_allow_html=True)
     uploaded = st.file_uploader(
-        "Drag & drop your ZIP (containing CSV files)",
+        "Drag & drop your ZIP (containing CSV / XLS / XLSX files)",
         type=["zip"],
-        label_visibility="collapsed",
     )
 
     st.markdown("### <span class='step-num'>2</span> Select Data Format", unsafe_allow_html=True)
     fmt = st.radio(
         "format",
         options=["Auto-detect", "PC Raw Data (Ope + Max paired)", "WRP Raw Data (single CSV per SN)"],
-        label_visibility="collapsed",
     )
 
     st.markdown("""
     <div class="info-card">
     <b>PC Raw Data</b> &nbsp;—&nbsp; two files per SN:<br>
-    &nbsp;&nbsp;<code>{SN}_Operational Current_*.csv</code><br>
-    &nbsp;&nbsp;<code>{SN}_Maximum Current_*.csv</code><br>
+    &nbsp;&nbsp;<code>{SN}_Operational Current_*.csv/xls/xlsx</code><br>
+    &nbsp;&nbsp;<code>{SN}_Maximum Current_*.csv/xls/xlsx</code><br>
     &nbsp;&nbsp;Column names wrapped in <code>[brackets]</code>
     <br><br>
     <b>WRP Raw Data</b> &nbsp;—&nbsp; one file per SN:<br>
-    &nbsp;&nbsp;<code>P172254XXXXXX.csv</code><br>
+    &nbsp;&nbsp;<code>P172254XXXXXX.csv / .xls / .xlsx</code><br>
     &nbsp;&nbsp;Contains TESTNUMBER / TESTSN / EQUPMENT columns
     </div>
     """, unsafe_allow_html=True)
@@ -483,7 +572,7 @@ with col_left:
 with col_right:
     st.markdown("### <span class='step-num'>3</span> Run Analysis", unsafe_allow_html=True)
 
-    run_btn = st.button("Analyze", type="primary", use_container_width=True)
+    run_btn = st.button("Analyze")
 
     if run_btn and uploaded:
         with st.spinner("Analyzing..."):
@@ -493,18 +582,35 @@ with col_right:
                     with zipfile.ZipFile(uploaded, "r") as zf:
                         zf.extractall(tmpdir)
 
-                    # Flatten: find all CSVs recursively
+                    # Flatten: find all CSV / XLS / XLSX recursively
+                    # For WRP: if a folder has both CSV and XLS for the same SN, prefer CSV
                     all_csvs = []
                     for root, dirs, files in os.walk(tmpdir):
+                        if not files:
+                            continue
+                        # Group files in this folder by stem (SN)
+                        by_stem = {}
                         for f in sorted(files):
-                            if f.lower().endswith(".csv") and not f.startswith("~"):
-                                all_csvs.append(os.path.join(root, f))
+                            if f.startswith("~"):
+                                continue
+                            ext = os.path.splitext(f)[1].lower()
+                            if ext in (".csv", ".xls", ".xlsx"):
+                                stem = os.path.splitext(f)[0]
+                                by_stem.setdefault(stem, []).append((ext, os.path.join(root, f)))
+                        for stem, candidates in by_stem.items():
+                            # Priority: .csv > .xlsx > .xls  (csv is most up-to-date)
+                            for preferred in (".csv", ".xlsx", ".xls"):
+                                match = [p for e, p in candidates if e == preferred]
+                                if match:
+                                    all_csvs.append(match[0])
+                                    break
 
                     # Determine format
                     detected_fmt = fmt
                     if fmt == "Auto-detect":
-                        has_ope = any("Operational" in f for f in all_csvs)
-                        has_max = any("Maximum" in f for f in all_csvs)
+                        basenames = [os.path.basename(p) for p in all_csvs]
+                        has_ope = any("Operational" in f for f in basenames)
+                        has_max = any("Maximum" in f for f in basenames)
                         detected_fmt = ("PC Raw Data (Ope + Max paired)"
                                         if (has_ope and has_max) else
                                         "WRP Raw Data (single CSV per SN)")
@@ -527,8 +633,8 @@ with col_right:
                                 errors.append("{}: missing Maximum file".format(sn))
                                 continue
                             try:
-                                df_ope = strip_brackets(pd.read_csv(ope_map[sn]))
-                                df_max = strip_brackets(pd.read_csv(max_map[sn]))
+                                df_ope = strip_brackets(read_data_file(ope_map[sn]))
+                                df_max = strip_brackets(read_data_file(max_map[sn]))
                                 block  = analyse_pc_sn(sn, df_ope, df_max)
                                 all_blocks.append(block)
                                 issue  = list(block.values())[0]["Issue"]
@@ -542,12 +648,17 @@ with col_right:
                         for path in all_csvs:
                             sn = os.path.splitext(os.path.basename(path))[0]
                             try:
-                                df    = pd.read_csv(path)
-                                block = analyse_wrp_sn(df)
-                                all_blocks.append(block)
-                                issue = list(block.values())[0]["Issue"]
-                                results_summary.append({"SN": sn, "Issue": issue,
-                                    "Format": "WRP Raw"})
+                                df     = read_data_file(path)
+                                if df.empty or "TESTNUMBER" not in df.columns:
+                                    errors.append("{}: empty or wrong format".format(sn))
+                                    continue
+                                blocks = analyse_wrp_sn(df)   # returns list of blocks
+                                all_blocks.extend(blocks)
+                                for block in blocks:
+                                    issue = list(block.values())[0]["Issue"]
+                                    equip = list(block.values())[0]["Equipment"]
+                                    results_summary.append({"SN": sn, "Issue": issue,
+                                        "Equipment": equip, "Format": "WRP Raw"})
                             except Exception as e:
                                 errors.append("{}: {}".format(sn, e))
 
@@ -594,8 +705,9 @@ with col_right:
         st.markdown("")
 
         # Summary table
-        df_summary = pd.DataFrame(summary)[["SN","Issue"]]
-        st.dataframe(df_summary, use_container_width=True, height=220, hide_index=True)
+        df_summary = pd.DataFrame(summary)
+        cols = [c for c in ["SN", "Equipment", "Issue"] if c in df_summary.columns]
+        st.dataframe(df_summary[cols], height=220)
 
         if errors:
             with st.expander("Errors ({})".format(len(errors))):
@@ -610,11 +722,10 @@ with col_right:
             data=xlsx_bytes,
             file_name="Mode_Hopping_Analysis_Result.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
         )
 
 # ── footer ────────────────────────────────────────────────────────────────────
-st.divider()
+st.markdown("---")
 st.markdown(
     '<p style="text-align:center; color:#455a64; font-family:monospace; font-size:0.75rem;">'
     'Mode Hopping Analysis Tool &nbsp;|&nbsp; Optical Transceiver QA'
