@@ -152,8 +152,8 @@ COL = dict(SN=1, WO=2, Issue=3, Equipment=4, CH=5,
 
 TEMPLATE_HEADERS = [
     "SN", "WO", "Issue", "Equipment", "CH",
-    "Operational Current", "Ope Tem", "Ope Wavelength", "Oper status",
-    "Max Current", "Max Temp", "Wavelength", "Max status",
+    "Operational Current", "Oper Temperature", "Oper Wavelength", "Oper status",
+    "Max Current", "Max Temperature", "Max Wavelength", "Max status",
 ]
 
 # ── analysis helpers ──────────────────────────────────────────────────────────
